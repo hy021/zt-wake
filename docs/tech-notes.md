@@ -117,3 +117,20 @@ apksigner sign --ks build/wol.jks --ks-pass pass:xxx --key-pass pass:xxx \
 - `native/nbl.c`: netlink neighbour table + ICMP echo
 - `openwrt/wolrelay`: router-side UDP 9 relay
 - `openwrt/wol-arp.sh` + `wolarp`: optional neighbour-table endpoint (skip it and MACs must be entered by hand)
+
+## 10. Automatic route selection (3.5)
+
+The two-mode switch is gone. On every wake the app resolves a path, in this order:
+
+1. **Not on a real LAN** (no `wlan*` / `eth*` / `ap*` interface with an IPv4 address) → tunnel relay.
+2. **On a LAN, and the host IP shares the phone's /24** → LAN. Subnet identity beats everything else: an ICMP-silent router is common, a wrong subnet is fatal.
+3. **On a LAN, host IP in a different /24** → tunnel. Broadcasting into somebody else's subnet would look like a successful send while never reaching home.
+4. **Host has no IP recorded** (older configs) → LAN if the gateway answers, tunnel otherwise.
+
+Gateway probing is ICMP first, then a TCP connect to 80/443 where a refusal also counts as "alive". Verdicts are cached for 30 s so tapping several cards does not re-probe each time.
+
+The broadcast target is now **subnet-directed** (`x.y.z.255`, derived from the host IP or the phone's own address) instead of `255.255.255.255`, which many APs and ROMs drop.
+
+While at it, the online-status poll became a 10-second silent round: it never paints the orange "probing" state, never repaints when the result equals the previous one, and jumps to a fresh round the moment the tunnel flips from unreachable to reachable. Pull-to-refresh is handled in `dispatchTouchEvent` at the Activity level, so it works over any child view instead of only over empty space — the gesture is observed, not consumed, so card taps and long-presses are unaffected.
+
+Version display follows `v<milestone> · b<versionCode>`: the milestone moves rarely (3.4 → 3.5), the build number bumps on every compile, so the name never drifts toward 10.0.

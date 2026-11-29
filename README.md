@@ -33,18 +33,22 @@ No public port exposed, no special firmware required.
    /etc/init.d/wolrelay enable && /etc/init.d/wolrelay start
    logread -t wolrelay         # expect: listen <tunnel addr>:9 -> <LAN broadcast>:9
    ```
-2. **Phone**: install the APK, switch to "ZT Remote", tap **"Open tunnel"** — the app lists the tunnel clients installed on the phone (ZeroTier / ZerotierFix / Tailscale / WireGuard / OpenVPN) and lets you pick one. Once connected, the header `ZT gateways x / y reachable` turns green.
-3. **Add a host**: name, MAC, LAN IP, and the relay's tunnel address (port 9 by default). Tap the card to wake.
+2. **Phone**: install the APK and tap **"Open tunnel"** — the app lists the tunnel clients installed on the phone (ZeroTier / ZerotierFix / Tailscale / WireGuard / OpenVPN) and lets you pick one. The status bar on top tells you what the next wake will use: `LAN available (gateway 192.168.1.1 ✓) → wake prefers LAN`.
+3. **Add a host**: name, MAC, LAN IP, and the relay's tunnel address (port 9 by default). Tap the card to wake — the app decides the path itself and tells you which one it took.
 
 ## Features
 
-- **Two modes**: LAN wake (direct broadcast) / **remote wake over a tunnel** (send to the relay, the relay broadcasts)
+- **One screen, automatic routing**: no mode switch to babysit. On wake the app checks whether the phone is on a real LAN and whether the host IP shares its /24 — same subnet wins LAN, otherwise the packet goes to the tunnel relay
+- **Tells you which path it took**: the card button turns into `sent · LAN` / `sent · tunnel`, the status line names the route, and a toast prints the destination address and port
 - **Any tunnel**: not bound to ZeroTier; "Open tunnel" enumerates installed tunnel clients for you to choose
 - **Host cards**: custom name, MAC, LAN IP, per-host gateway address and port; tap the card to wake
-- **Online status**: ICMP → port handshake → fast RST → NetBIOS, multi-stage detection, parallel probing, results in about 1 second; pull-to-refresh shows `probing … n / m`
+- **Online status**: ICMP → port handshake → fast RST → NetBIOS, multi-stage detection, parallel probing, results in about 1 second
+- **Self-refreshing status**: a silent check every 10 seconds keeps the dots honest (a host that comes up after the tunnel connects flips to online by itself); probes never show "probing" or flicker orange — only a real state change repaints. Manual pull-to-refresh still shows full progress
+- **Whole-screen pull to refresh**: drag down anywhere — on a card, on the header, on the status bar — not just on empty space
 - **LAN scan**: range computed from the real netmask, rows appear as they are found, router-generated false positives filtered out
 - **Hostname resolution**: system PTR → mDNS → HTTP `<title>`, three-level fallback
 - **Gateway status**: gateway addresses on the cards are de-duplicated, header shows `x / y reachable`, each card shows `up / up·refused / down`
+- **Config export / import**: one JSON with every host plus the current mode. Export through the system file picker (no storage permission needed), import to restore after a reinstall or on a new phone. MACs are validated on import, bad rows are skipped
 - **Native ICMP**: `native/nbl.c` implements ICMP echo (works with normal app permissions), multi-threaded without cross-talk
 
 ## Screens
@@ -61,7 +65,7 @@ No public port exposed, no special firmware required.
 </tr>
 </table>
 
-*Rendered from the app's real layout and colors; host names, MACs and IPs are placeholder data.*
+*Rendered from the app's real layout and colors; host names, MACs and IPs are placeholder data. The list, scan and add-host screens are unchanged; the two-mode switch in the first two shots was replaced in 3.5 by the automatic routing bar described above.*
 
 ## Layout
 

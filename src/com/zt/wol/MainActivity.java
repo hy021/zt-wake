@@ -17,7 +17,11 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.net.ConnectivityManager;
 import android.net.DhcpInfo;
+import android.net.LinkProperties;
+import android.net.RouteInfo;
+import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.os.Handler;
@@ -44,6 +48,12 @@ import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.FileReader;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 import java.net.ConnectException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
@@ -90,7 +100,7 @@ public class MainActivity extends Activity {
     private boolean ztPolling = false;
     private static final String ZT_PKG = "net.kaaass.zerotierfix";
 
-    /* ZT 网关状态：0 待检测 / 1 ICMP 通 / 2 拒绝或端口通 / 3 不通 */
+    /* 隧道中继状态：0 待检测 / 1 ICMP 通 / 2 拒绝或端口通 / 3 不通 */
     private static final int GW_PEND = 0, GW_OK = 1, GW_RST = 2, GW_DOWN = 3;
     private final ArrayList<String> ztGws = new ArrayList<>();
     private final java.util.HashMap<String, Integer> gwState = new java.util.HashMap<>();
@@ -102,17 +112,60 @@ public class MainActivity extends Activity {
     private final ArrayList<String> gwViewBase = new ArrayList<>();
     private String scanInfo = "";
     private float pullStartY = -1f, pullDy = 0f;
+    private boolean pullFromTop = false;
+    private ScrollView rootScroll;
+
+    /** 全屏下拉：在 Activity 层观察手指轨迹，不在子控件上抢事件 */
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent e) {
+        handlePullGesture(e);
+        return super.dispatchTouchEvent(e);
+    }
+
+    private void handlePullGesture(MotionEvent e) {
+        if (rootScroll == null) return;
+        View child = rootScroll.getChildAt(0);
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                pullFromTop = rootScroll.getScrollY() == 0;
+                pullStartY = e.getY();
+                pullDy = 0f;
+                break;
+            case MotionEvent.ACTION_MOVE:
+                if (pullFromTop && pullStartY >= 0) {
+                    pullDy = e.getY() - pullStartY;
+                    if (pullDy > dp(4) && child != null) {
+                        child.setTranslationY(Math.min(pullDy * 0.45f, dp(96)));
+                    }
+                }
+                break;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                if (child != null) child.animate().translationY(0f).setDuration(180).start();
+                if (pullFromTop && pullDy > dp(120) && rootScroll.getScrollY() == 0) {
+                    refreshStatuses();
+                }
+                pullStartY = -1f;
+                pullDy = 0f;
+                pullFromTop = false;
+                break;
+        }
+    }
 
     @Override
     protected void onResume() {
         super.onResume();
         if (ztMode) startZtPoll();
+        refreshPath();
+        ui.removeCallbacks(autoStatusTick);
+        ui.postDelayed(autoStatusTick, 10000);
     }
 
     @Override
     protected void onPause() {
         super.onPause();
         stopZtPoll();
+        ui.removeCallbacks(autoStatusTick);   /* 退到后台就别再探了 */
     }
 
     @Override
@@ -124,7 +177,7 @@ public class MainActivity extends Activity {
         getWindow().setNavigationBarColor(0xFF070C11);
 
         sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-        ztMode = sp.getBoolean("zt", true);
+        ztMode = true;   /* 统一界面：隧道状态常驻轮询，唤醒走路自动判定 */
         loadHosts();
 
         FrameLayout root = new FrameLayout(this);
@@ -132,6 +185,7 @@ public class MainActivity extends Activity {
         root.setBackground(new TechBackground());
 
         ScrollView scroll = new ScrollView(this);
+        rootScroll = scroll;
         scroll.setFillViewport(true);
         scroll.setClipToPadding(false);
         scroll.setBackgroundColor(0xFF0A141B);
@@ -145,42 +199,8 @@ public class MainActivity extends Activity {
         root.addView(scroll, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // 下拉刷新：从顶部往下拽时内容跟随位移，松手超过阈值触发检测
-        scroll.setOnTouchListener(new View.OnTouchListener() {
-            @Override public boolean onTouch(View v, MotionEvent e) {
-                View child = scroll.getChildAt(0);
-                switch (e.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN:
-                        pullStartY = e.getY();
-                        pullDy = 0f;
-                        break;
-                    case MotionEvent.ACTION_MOVE:
-                        if (pullStartY >= 0 && scroll.getScrollY() == 0) {
-                            pullDy = e.getY() - pullStartY;
-                            if (pullDy > dp(4) && child != null) {
-                                float t = Math.min(pullDy * 0.45f, dp(96));
-                                child.setTranslationY(t);
-                            }
-                        }
-                        break;
-                    case MotionEvent.ACTION_UP:
-                    case MotionEvent.ACTION_CANCEL:
-                        if (child != null) {
-                            child.animate().translationY(0f).setDuration(180).start();
-                        }
-                        if (pullDy > dp(120) && scroll.getScrollY() == 0) {
-                            refreshStatuses();
-                        }
-                        pullStartY = -1f;
-                        pullDy = 0f;
-                        break;
-                }
-                return false;
-            }
-        });
-
         buildHeader(content);
-        buildModeSwitch(content);
+        buildPathBar(content);
         buildZtPanel(content);
         buildListHeader(content);
         buildHostArea(content);
@@ -266,7 +286,7 @@ public class MainActivity extends Activity {
         tabLan = new TextView(this);
         tabZt = new TextView(this);
         setupTab(tabLan, "局域网");
-        setupTab(tabZt, "ZT 远程");
+        setupTab(tabZt, "隧道远程");
 
         wrap.addView(tabLan, new LinearLayout.LayoutParams(0, dp(46), 1f));
         wrap.addView(tabZt, new LinearLayout.LayoutParams(0, dp(46), 1f));
@@ -290,7 +310,7 @@ public class MainActivity extends Activity {
         tv.setLetterSpacing(0.06f);
     }
 
-    /** ZT 远程页顶部：拉起 ZerotierFix + 隧道状态（方案2：只做状态显示，不做连接控制） */
+    /** 隧道页顶部：拉起隧道客户端 + 中继状态（方案2：只做状态显示，不做连接控制） */
     private void buildZtPanel(LinearLayout parent) {
         ztPanel = new LinearLayout(this);
         ztPanel.setOrientation(LinearLayout.HORIZONTAL);
@@ -329,7 +349,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         ztState = new TextView(this);
-        ztState.setText("ZT 隧道：检测中");
+        ztState.setText("隧道：检测中");
         ztState.setTextSize(11.5f);
         ztState.setTextColor(0xFF8A6F2B);
         ztState.setSingleLine(true);
@@ -417,7 +437,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 从所有卡片收集 ZT 网关地址（去掉 :9 端口，按 IP 去重） */
+    /** 从所有卡片收集隧道中继地址（去掉 :9 端口，按 IP 去重） */
     private void collectZtGateways() {
         ztGws.clear();
         for (int i = 0; i < hosts.length(); i++) {
@@ -429,7 +449,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** "192.168.1.1:9" -> "192.168.1.1" */
+    /** "192.168.10.1:9" -> "192.168.10.1" */
     private String ztGwOf(String zt) {
         if (zt == null) return "";
         String t = zt.trim();
@@ -462,7 +482,7 @@ public class MainActivity extends Activity {
         return 0xFF8A6F2B;
     }
 
-    /** 顶部汇总：● ZT 网关 1 / 2 可达 */
+    /** 顶部汇总：● 隧道中继 1 / 2 可达 */
     private void paintGwSummary() {
         if (ztState == null) return;
         int total = ztGws.size(), on = 0, pend = 0;
@@ -473,13 +493,13 @@ public class MainActivity extends Activity {
             if (s == GW_PEND) pend++;
         }
         if (total == 0) {
-            ztState.setText("● ZT 网关：未配置");
+            ztState.setText("● 隧道中继：未配置");
             ztState.setTextColor(0xFF57707C);
         } else if (pend > 0 && on == 0) {
-            ztState.setText("● ZT 网关 " + on + " / " + total + " 可达");
+            ztState.setText("● 隧道中继 " + on + " / " + total + " 可达");
             ztState.setTextColor(0xFF8A6F2B);
         } else {
-            ztState.setText("● ZT 网关 " + on + " / " + total + " 可达");
+            ztState.setText("● 隧道中继 " + on + " / " + total + " 可达");
             ztState.setTextColor(on == total ? 0xFF5FF0A8
                     : (on == 0 ? 0xFF57707C : 0xFFE0A030));
         }
@@ -580,10 +600,29 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean tunnelOk = false;
+
     private final Runnable ztTick = new Runnable() {
         @Override public void run() {
             if (!ztPolling) return;
             probeGateways(false);
+            int ok = 0;
+            for (Integer v : gwState.values()) if (v != null && v == GW_OK) ok++;
+            if (ok > 0 && !tunnelOk) {      /* 隧道刚从不通变通：立刻重测一次主机状态 */
+                tunnelOk = true;
+                refreshStatuses(true);
+            } else if (ok == 0) {
+                tunnelOk = false;
+            }
+            ui.postDelayed(this, 10000);
+        }
+    };
+
+    /** 每 10 秒静默巡检一次：隧道晚连上、设备刚开机都能自动变回在线，不用手动下拉 */
+    private final Runnable autoStatusTick = new Runnable() {
+        @Override public void run() {
+            if (isFinishing()) return;
+            if (!refreshingStatus) refreshStatuses(true);
             ui.postDelayed(this, 10000);
         }
     };
@@ -675,13 +714,53 @@ public class MainActivity extends Activity {
         vlp.topMargin = dp(18);
         vlp.bottomMargin = dp(10);
         parent.addView(tvVer, vlp);
+
+        // 配置导入 / 导出：换机或重装后一键恢复主机列表
+        LinearLayout cfgRow = new LinearLayout(this);
+        cfgRow.setOrientation(LinearLayout.HORIZONTAL);
+        cfgRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.bottomMargin = dp(16);
+        cfgRow.setLayoutParams(rlp);
+
+        TextView bExp = cfgButton("导出配置");
+        TextView bImp = cfgButton("导入配置");
+        bExp.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { exportConfig(); }
+        });
+        bImp.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { importConfig(); }
+        });
+        cfgRow.addView(bExp, new LinearLayout.LayoutParams(0, dp(42), 1f));
+        View gap = new View(this);
+        cfgRow.addView(gap, new LinearLayout.LayoutParams(dp(10), dp(1)));
+        cfgRow.addView(bImp, new LinearLayout.LayoutParams(0, dp(42), 1f));
+        parent.addView(cfgRow);
     }
 
-    /** 版本号取自 manifest，改一处即可 */
+    private TextView cfgButton(String label) {
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextSize(13);
+        tv.setGravity(Gravity.CENTER);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextColor(C_CYAN_SOFT);
+        tv.setLetterSpacing(0.04f);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(12));
+        bg.setColor(0xFF0B141B);
+        bg.setStroke(dp(1), C_LINE);
+        tv.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), bg, bg));
+        return tv;
+    }
+
+    /** 版本名走里程碑（3.5 / 3.6），每次编译只加 build 号，永远顶不到 10.0 */
     private String appVersion() {
         try {
-            return getString(R.string.app_name) + "  v"
-                    + getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            android.content.pm.PackageInfo pi =
+                    getPackageManager().getPackageInfo(getPackageName(), 0);
+            return getString(R.string.app_name) + "  v" + pi.versionName + " · b" + pi.versionCode;
         } catch (Throwable t) {
             return getString(R.string.app_name);
         }
@@ -692,6 +771,7 @@ public class MainActivity extends Activity {
     private void refreshList() {
         hostList.removeAllViews();
         statusViews.clear();
+        hostSt.clear();
         gwViews.clear();
         gwViewIp.clear();
         gwViewBase.clear();
@@ -790,7 +870,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView tvRoute = new TextView(this);
-        tvRoute.setText(zt.isEmpty() ? "未绑定 ZT 网关" : "ZT → " + zt + ":" + port);
+        tvRoute.setText(zt.isEmpty() ? "未绑定隧道中继" : "隧道 → " + zt + ":" + port);
         tvRoute.setTextSize(10.5f);
         tvRoute.setTypeface(Typeface.MONOSPACE);
         tvRoute.setTextColor(zt.isEmpty() ? 0xFF48606C : 0xFF3E9FB8);
@@ -804,7 +884,7 @@ public class MainActivity extends Activity {
             String gwIp = ztGwOf(zt);
             gwViews.add(tvGw);
             gwViewIp.add(gwIp);
-            gwViewBase.add("ZT → " + zt + ":" + port);
+            gwViewBase.add("隧道 → " + zt + ":" + port);
             tvGw.setText(gwLabel(gwIp));
             tvGw.setTextColor(gwColor(gwIp));
         }
@@ -852,7 +932,7 @@ public class MainActivity extends Activity {
         card.addView(right, rlp);
 
         card.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { wake(name, mac, zt, port, action, v); }
+            @Override public void onClick(View v) { wake(name, mac, zt, port, ip, action, v); }
         });
         card.setOnLongClickListener(new View.OnLongClickListener() {
             @Override public boolean onLongClick(View v) {
@@ -864,7 +944,7 @@ public class MainActivity extends Activity {
     }
 
     private void showHostMenu(final int index, final String name) {
-        String[] items = {"重命名 / 改 MAC", "修改 ZT 网关", "删除"};
+        String[] items = {"重命名 / 改 MAC", "修改隧道中继", "删除"};
         AlertDialog.Builder b = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert);
         b.setTitle(name);
         b.setItems(items, new DialogInterface.OnClickListener() {
@@ -930,7 +1010,7 @@ public class MainActivity extends Activity {
         row.setGravity(Gravity.CENTER_VERTICAL);
 
         EditText ztIn = new EditText(this);
-        ztIn.setHint("该主机所在路由器的 ZT 地址");
+        ztIn.setHint("该主机所在路由器的隧道地址（ZT / Tailscale / WireGuard 均可）");
         ztIn.setHintTextColor(0xFF4E6B77);
         ztIn.setTextColor(C_TEXT);
         ztIn.setTextSize(14);
@@ -982,7 +1062,7 @@ public class MainActivity extends Activity {
         TextView hint = new TextView(this);
         hint.setText(isEdit
                 ? "IP 用于判断在线状态，留空则不检测"
-                : "ZT 地址留空 = 只在局域网唤醒；IP 留空 = 不检测在线状态");
+                : "隧道地址留空 = 只在局域网唤醒；IP 留空 = 不检测在线状态");
         hint.setTextSize(11.5f);
         hint.setTextColor(0xFF4E6B77);
         hint.setPadding(dp(4), dp(10), 0, 0);
@@ -1083,9 +1163,154 @@ public class MainActivity extends Activity {
         }
     }
 
+    // ---------------- 走路判定（局域网 / 隧道） ----------------
+
+    private static final int LAN_PATH = 0, TUN_PATH = 1;
+
+    private TextView pathBar;
+    private long routeAt = 0L;
+    private boolean envWifi = false, envGw = false;
+    private String envGwIp = "";
+
+    private void buildPathBar(LinearLayout parent) {
+        pathBar = new TextView(this);
+        pathBar.setTextSize(11.5f);
+        pathBar.setTextColor(0xFF6FA8BE);
+        pathBar.setPadding(dp(14), dp(11), dp(14), dp(11));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(14));
+        bg.setColor(0xFF0B141B);
+        bg.setStroke(dp(1), C_LINE);
+        pathBar.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(10);
+        pathBar.setLayoutParams(lp);
+        pathBar.setText("● 正在判断当前网络…");
+        parent.addView(pathBar);
+        ui.postDelayed(new Runnable() {
+            @Override public void run() { refreshPath(); }
+        }, 150);
+    }
+
+    /** 后台探测，绝不占用界面线程 */
+    private void refreshPath() {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                refreshRouteEnv(true);
+                final String txt = pathText();
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (pathBar != null) pathBar.setText(txt);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private String pathText() {
+        if (!envWifi) return "● 未连局域网（Wi‑Fi / 网线）→ 唤醒走隧道中继";
+        if (envGwIp.isEmpty()) return "● 已连 Wi‑Fi，取不到网关 → 唤醒按网段判断";
+        return "● 局域网可用（网关 " + envGwIp + (envGw ? " ✓" : " ✕（禁 ping 也走局域网）")
+                + "）→ 唤醒优先局域网";
+    }
+
+    /** 结果缓存 30 秒，连续点几台机器不会反复探测 */
+    private void refreshRouteEnv(boolean force) {
+        long now = System.currentTimeMillis();
+        if (!force && now - routeAt < 30000) return;
+        routeAt = now;
+        boolean wifi = false, gw = false;
+        String gwIp = "";
+        try {
+            localRange();
+            String n = usedIface == null ? "" : usedIface.toLowerCase();
+            wifi = !selfIp.isEmpty() && (n.startsWith("wlan") || n.startsWith("eth")
+                    || n.startsWith("ap") || n.startsWith("wifi"));
+            if (wifi) {
+                gwIp = gatewayIp();
+                if (!gwIp.isEmpty()) {
+                    gw = icmpRtt(gwIp, 700) >= 0;
+                    if (!gw) {
+                        for (int p : new int[]{80, 443}) {
+                            int ms = tcpRstRtt(gwIp, p);
+                            if (ms > 0) { gw = true; break; }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        envWifi = wifi;
+        envGw = gw;
+        envGwIp = gwIp;
+    }
+
+    /** DHCP 网关，Wi‑Fi 取不到就退到链路默认路由（有线 / 热点都覆盖） */
+    private String gatewayIp() {
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            if (wm != null) {
+                DhcpInfo d = wm.getDhcpInfo();
+                if (d != null && d.gateway != 0) return dhcpIp(d.gateway);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                LinkProperties lp = cm.getLinkProperties(cm.getActiveNetwork());
+                if (lp != null) {
+                    for (RouteInfo rt : lp.getRoutes()) {
+                        if (rt.isDefaultRoute() && rt.getGateway() != null) {
+                            String g = rt.getGateway().getHostAddress();
+                            if (g != null && !g.contains(":")) return g;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
+    }
+
+    private static String dhcpIp(int v) {
+        return (v & 0xFF) + "." + ((v >> 8) & 0xFF) + "." + ((v >> 16) & 0xFF) + "."
+                + ((v >> 24) & 0xFF);
+    }
+
+    private boolean same24(String a, String b) {
+        int x = ipToInt(a) >>> 8, y = ipToInt(b) >>> 8;
+        return x != 0 && x == y;
+    }
+
+    private int decideRoute(String hostIp) {
+        refreshRouteEnv(false);
+        if (!envWifi) return TUN_PATH;                    /* 没连局域网，只能走隧道 */
+        String h = hostIp == null ? "" : hostIp.trim();
+        if (!h.isEmpty() && same24(h, selfIp)) return LAN_PATH;  /* 同网段最硬 */
+        if (!h.isEmpty() && !selfIp.isEmpty()) return TUN_PATH; /* 明确不同段：别往别人家广播 */
+        return envGw ? LAN_PATH : TUN_PATH;
+    }
+
+    /** 定向广播优先（255.255.255.255 常被 AP / ROM 拦） */
+    private String lanBroadcast(String hostIp) {
+        try {
+            String h = hostIp == null ? "" : hostIp.trim();
+            if (!h.isEmpty() && !selfIp.isEmpty() && same24(h, selfIp)) {
+                return ipStr((ipToInt(h) & 0xFFFFFF00) | 0xFF);
+            }
+            if (!selfIp.isEmpty()) {
+                return ipStr((ipToInt(selfIp) & 0xFFFFFF00) | 0xFF);
+            }
+        } catch (Throwable ignored) {
+        }
+        return "255.255.255.255";
+    }
+
     // ---------------- 唤醒 ----------------
 
-    private void wake(String name, String mac, String zt, int port,
+    private void wake(String name, String mac, String zt, int port, String ip,
                       TextView action, View card) {
         long now = System.currentTimeMillis();
         if (now - lastWakeAt < 900) return;
@@ -1097,8 +1322,11 @@ public class MainActivity extends Activity {
             return;
         }
 
-        if (ztMode && zt.isEmpty()) {
-            toast("这台没有绑定 ZT 网关，长按卡片补填");
+        /* 自动选路：同网段 / 网关可达 → 局域网；否则走隧道中继 */
+        final int route = decideRoute(ip);
+        final boolean lanPath = route == LAN_PATH;
+        if (!lanPath && zt.isEmpty()) {
+            toast("当前不在同一局域网，这台也没配隧道中继");
             return;
         }
 
@@ -1111,17 +1339,14 @@ public class MainActivity extends Activity {
                     }
                 }).start();
 
-        final boolean useZt = ztMode;
-        final String fZt = zt;
         final int fPort = port;
+        final String fTarget = lanPath ? lanBroadcast(ip) : zt;
 
         new Thread(new Runnable() {
             @Override public void run() {
                 String err = null;
                 try {
-                    InetAddress target = useZt
-                            ? InetAddress.getByName(fZt)
-                            : InetAddress.getByName("255.255.255.255");
+                    InetAddress target = InetAddress.getByName(fTarget);
                     byte[] pkt = magicPacket(macBytes);
                     DatagramSocket sock = new DatagramSocket();
                     sock.setBroadcast(true);
@@ -1137,14 +1362,16 @@ public class MainActivity extends Activity {
                 ui.post(new Runnable() {
                     @Override public void run() {
                         if (fErr == null) {
-                            action.setText("已发送 ✓");
+                            String via = lanPath ? "局域网" : "隧道中继";
+                            action.setText(lanPath ? "已发 · LAN" : "已发 · 隧道");
                             action.setTextColor(0xFF5FF0A8);
-                            tvStatus.setText("● 已唤醒「" + name + "」");
+                            tvStatus.setText("● 经" + via + "唤醒「" + name + "」");
                             tvStatus.setTextColor(0xFF4E7484);
+                            toast("走" + via + " → " + fTarget + ":" + fPort);
                         } else {
                             action.setText("失败");
                             action.setTextColor(0xFFFF7B72);
-                            tvStatus.setText("✕ 发送失败：" + fErr);
+                            tvStatus.setText("✕ 发送失败（" + (lanPath ? "局域网" : "隧道") + "）：" + fErr);
                             tvStatus.setTextColor(0xFF4E7484);
                         }
                         ui.postDelayed(new Runnable() {
@@ -1167,7 +1394,7 @@ public class MainActivity extends Activity {
         if (ztPanel != null) ztPanel.setVisibility(ztMode ? View.VISIBLE : View.GONE);
         if (ztMode) startZtPoll(); else stopZtPoll();
         if (tvStatus != null) {
-            tvStatus.setText("● " + (ztMode ? "ZT 远程模式" : "局域网模式"));
+            tvStatus.setText("● 自动选路：同网段走局域网，否则走隧道");
             tvStatus.setTextColor(0xFF4E7484);
         }
     }
@@ -1782,15 +2009,19 @@ public class MainActivity extends Activity {
 
     // ---------------- 在线状态 ----------------
 
-    private void refreshStatuses() {
-        if (ztMode) probeGateways(true);      /* 下拉时网关一起重测 */
+    private void refreshStatuses() { refreshStatuses(false); }
+
+    /** quiet=true：后台每 10 秒的静默巡检，只改状态点，不闪顶部文字 */
+    private void refreshStatuses(final boolean quiet) {
+        quietRound = quiet;
+        if (ztMode && !quiet) probeGateways(true);   /* 手动刷新时网关一起重测 */
         if (hosts.length() == 0) return;
         refreshingStatus = true;
         final int gen = ++statusGen;      /* 重复下拉直接作废旧一轮，绝不再“没反应” */
         checkDone = 0;
         checkTotal = 0;
         onlineCount = 0;
-        if (tvPull != null) {
+        if (!quiet && tvPull != null) {
             tvPull.setText("检 测 中 … 0 / " + hosts.length());
             tvPull.setTextColor(0xFF3AAFC8);
         }
@@ -1804,7 +2035,7 @@ public class MainActivity extends Activity {
                 applyStatus(idx, gen, ST_UNKNOWN);
                 continue;
             }
-            applyStatus(idx, gen, ST_CHECKING);
+            if (!quiet) applyStatus(idx, gen, ST_CHECKING);
             checkTotal++;
             pool.execute(new Runnable() {
                 @Override public void run() {
@@ -1815,29 +2046,39 @@ public class MainActivity extends Activity {
                             applyStatus(idx, gen, up ? ST_ONLINE : ST_OFFLINE);
                             checkDone++;
                             if (up) onlineCount++;
-                            if (tvPull != null) {
+                            if (!quiet && tvPull != null) {
                                 tvPull.setText("检 测 中 … " + checkDone + " / " + checkTotal);
                             }
-                            if (checkDone >= checkTotal) finishRefresh(gen);
+                            if (checkDone >= checkTotal) finishRefresh(gen, quiet);
                         }
                     });
                 }
             });
         }
-        if (checkTotal == 0) { finishRefresh(gen); return; }
+        if (checkTotal == 0) { finishRefresh(gen, quiet); return; }
 
         /* 兜底：万一某个探测卡住，8 秒后强制收尾，避免“一直检测中、刷新没反应” */
         ui.postDelayed(new Runnable() {
             @Override public void run() {
-                if (gen == statusGen && refreshingStatus && checkDone < checkTotal) finishRefresh(gen);
+                if (gen == statusGen && refreshingStatus && checkDone < checkTotal) finishRefresh(gen, quiet);
             }
         }, 8000);
     }
+
+    /* 卡片上当前显示的每台主机状态，用来判断“状态有没有真的变” */
+    private final java.util.ArrayList<Integer> hostSt = new java.util.ArrayList<>();
+    private boolean quietRound = false;
 
     private void applyStatus(int idx, int gen, int st) {
         if (gen != statusGen || idx < 0 || idx >= statusViews.size()) return;
         JSONObject o = hosts.optJSONObject(idx);
         String ip = o == null ? "" : o.optString("ip", "");
+        while (hostSt.size() <= idx) hostSt.add(-1);
+        int prev = hostSt.get(idx);
+        /* 静默巡检：不显示“检测中”，也不把已知状态翻成橙色 */
+        if (st == ST_CHECKING && quietRound) return;
+        if (st != ST_CHECKING && st == prev) return;   /* 结果和上次一样：不重画，杜绝闪烁 */
+        hostSt.set(idx, st);
         paintStatus(statusViews.get(idx), st, ip);
     }
 
@@ -1861,10 +2102,10 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void finishRefresh(int gen) {
+    private void finishRefresh(int gen, boolean quiet) {
         if (gen != statusGen) return;
         refreshingStatus = false;
-        if (tvPull == null) return;
+        if (quiet || tvPull == null) return;
         tvPull.setText("✓ " + onlineCount + " / " + hosts.length() + " 在线 · 再下拉可刷新");
         tvPull.setTextColor(0xFF4E7484);
         ui.postDelayed(new Runnable() {
@@ -2010,6 +2251,151 @@ public class MainActivity extends Activity {
             try { s.close(); } catch (IOException ignored) { }
         }
     }
+    // ---------------- 配置导入导出 ----------------
+
+    private static final int REQ_EXPORT = 101, REQ_IMPORT = 102;
+
+    private void exportConfig() {
+        try {
+            String ts = new SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(new Date());
+            Intent it = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            it.addCategory(Intent.CATEGORY_OPENABLE);
+            it.setType("application/json");
+            it.putExtra(Intent.EXTRA_TITLE, "zt-wake-config-" + ts + ".json");
+            startActivityForResult(it, REQ_EXPORT);
+        } catch (Throwable t) {
+            toast("没有可用的文件管理器");
+        }
+    }
+
+    private void importConfig() {
+        try {
+            Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            it.addCategory(Intent.CATEGORY_OPENABLE);
+            it.setType("*/*");
+            startActivityForResult(it, REQ_IMPORT);
+        } catch (Throwable t) {
+            toast("没有可用的文件管理器");
+        }
+    }
+
+    /** 配置内容：主机列表 + 当前模式，纯 JSON，人眼可读、可手工改 */
+    private String buildConfigJson() {
+        JSONObject o = new JSONObject();
+        try {
+            o.put("app", "zt-wake");
+            o.put("format", 1);
+            o.put("version", appVersion());
+            o.put("exported_at",
+                    new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date()));
+            o.put("zt_mode", ztMode);
+            o.put("hosts", hosts);
+        } catch (Exception ignored) {
+        }
+        return o.toString();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        if (requestCode == REQ_EXPORT) writeConfig(uri);
+        else if (requestCode == REQ_IMPORT) readConfig(uri);
+    }
+
+    private void writeConfig(Uri uri) {
+        OutputStream os = null;
+        try {
+            os = getContentResolver().openOutputStream(uri, "wt");
+            if (os == null) throw new IOException("无法写入");
+            os.write(buildConfigJson().getBytes("UTF-8"));
+            os.flush();
+            toast("已导出 " + hosts.length() + " 台设备");
+        } catch (Throwable t) {
+            toast("导出失败：" + t.getMessage());
+        } finally {
+            try { if (os != null) os.close(); } catch (IOException ignored) { }
+        }
+    }
+
+    private void readConfig(Uri uri) {
+        String text;
+        try {
+            InputStream is = getContentResolver().openInputStream(uri);
+            if (is == null) throw new IOException("无法读取");
+            BufferedReader br = new BufferedReader(new InputStreamReader(is, "UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line).append('\n');
+            br.close();
+            text = sb.toString().trim();
+        } catch (Throwable t) {
+            toast("读取失败：" + t.getMessage());
+            return;
+        }
+
+        JSONArray arr;
+        boolean ztm = ztMode;
+        try {
+            if (text.startsWith("[")) {
+                arr = new JSONArray(text);
+            } else {
+                JSONObject o = new JSONObject(text);
+                arr = o.optJSONArray("hosts");
+                if (arr == null) arr = new JSONArray();
+                ztm = o.optBoolean("zt_mode", ztMode);
+            }
+        } catch (Throwable t) {
+            toast("不是有效的配置文件");
+            return;
+        }
+
+        JSONArray clean = new JSONArray();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject h = arr.optJSONObject(i);
+            if (h == null) continue;
+            String mac = h.optString("mac", "").trim().toUpperCase();
+            if (!validMac(mac)) continue;              // 坏数据直接跳过，不让它污染列表
+            try {
+                JSONObject n = new JSONObject();
+                n.put("name", h.optString("name", "未命名"));
+                n.put("mac", mac);
+                n.put("zt", h.optString("zt", "").trim());
+                n.put("port", h.optInt("port", DEFAULT_PORT));
+                clean.put(n);
+            } catch (Exception ignored) {
+            }
+        }
+        if (clean.length() == 0) {
+            toast("文件里没有可识别的设备");
+            return;
+        }
+
+        final JSONArray imported = clean;
+        final boolean mode = ztm;
+        AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("导入配置")
+                .setMessage("共 " + clean.length() + " 台设备，将覆盖当前列表（" + hosts.length() + " 台）。"
+                        + "\n导出过的文件可以反复导入。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("覆盖导入", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) { applyImport(imported, mode); }
+                })
+                .create();
+        styleDialog(dlg);
+        dlg.show();
+    }
+
+    private void applyImport(JSONArray imported, boolean mode) {
+        hosts = imported;
+        saveHosts();
+        ztMode = true;          /* 统一界面后不再区分模式，导入仅还原主机列表 */
+        refreshList();
+        refreshMode();
+        toast("已导入 " + hosts.length() + " 台设备");
+    }
+
     // ---------------- 数据 ----------------
 
     private void loadHosts() {
